@@ -1,0 +1,24 @@
+services:
+  treasury-api:
+    build: .
+    container_name: sa-fx-treasury-api
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./db:/app/db
+      - ./ore_runs:/app/ore_runs
+    restart: unless-stopped
+
+  treasury-workbench:
+    build: .
+    container_name: sa-fx-treasury-workbench
+    command: streamlit run app/Home.py --server.address=0.0.0.0 --server.port=8501
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./db:/app/db
+      - ./ore_runs:/app/ore_runs
+    depends_on:
+      - treasury-api
+    restart: unless-stopped
