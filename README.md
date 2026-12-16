@@ -41,4 +41,5 @@ pip install -r requirements.txt
 streamlit run app/Home.py
 
 # (Optional) Launch the FastAPI Swagger Docs in a second terminal
-uvicorn api.main:app --reload
+uvicorn api.main:app --reload> **Live Interactive Workbench:** [Launch SA FX Hedging & ORE Workbench](https://YOUR-LIVE-APP-URL.streamlit.app)  
+> *Hosted live on Streamlit Community Cloud — upload your own CSV/Excel cash flows or test the pre-loaded SA exporter dataset directly in your browser.*
