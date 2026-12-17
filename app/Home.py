@@ -42,6 +42,7 @@ from core.layered_hedging import LAYERING_PROFILES, build_layered_hedge_schedule
 from core.market_data import MarketSnapshot, fetch_live_market_data
 from core.ore_engine import run_ore_xva_analysis
 from core.risk_metrics import compute_portfolio_var
+from core.smart_ingestion import render_smart_ingestion_panel
 from db.ledger import TreasuryLedger
 
 
@@ -305,8 +306,8 @@ st.divider()
 # =============================================================================
 st.markdown("### 2. Cash Flow Data Ingestion & Live Editor")
 st.caption(
-    "Upload any corporate FX cash flow CSV/Excel file, or edit/add/delete rows directly below. "
-    "Positive = Inflow (Export), Negative = Outflow (Import). Every calculation below reacts live."
+    "Upload any corporate FX cash flow CSV/Excel file (standard ledgers or multi-sheet liquidity models), "
+    "or edit/add/delete rows directly below. Positive = Inflow (Export), Negative = Outflow (Import)."
 )
 
 up_col1, up_col2, up_col3 = st.columns([2.5, 1.2, 1.2])
@@ -334,20 +335,35 @@ with up_col3:
             start_date=base_mkt.as_of, horizon_months=12
         )
         st.session_state["data_label"] = "Pre-Loaded Demo: Highveld Bulk Resources (SA Commodity Exporter)"
+        st.session_state.pop("cashflow_editor", None)
+        st.session_state.pop("_smart_auto_loaded_sig", None)
         st.rerun()
 
+if st.session_state.get("_upload_success_msg"):
+    st.success(st.session_state.pop("_upload_success_msg"))
+
 if uploaded is not None:
-    try:
-        raw_up = pd.read_csv(uploaded) if uploaded.name.endswith(".csv") else pd.read_excel(uploaded)
-        cleaned = normalize_cashflow_dataframe(raw_up, as_of=mkt.as_of)
-        if cleaned.empty:
-            st.error("No valid USD, EUR, or GBP rows found in that file. Check the CSV template format.")
+    def _normalize_smart_upload(df: pd.DataFrame) -> pd.DataFrame:
+        df_in = df.copy()
+        if "description" in df_in.columns and "category" not in df_in.columns:
+            df_in = df_in.rename(columns={"description": "category"})
+        return normalize_cashflow_dataframe(df_in, as_of=mkt.as_of)
+
+    ingested_df, ingested_label = render_smart_ingestion_panel(
+        uploaded,
+        _normalize_smart_upload,
+    )
+    if ingested_df is not None:
+        if ingested_df.empty:
+            st.error("No valid USD, EUR, or GBP rows remained after normalization. Check your currency and date selections.")
         else:
-            st.session_state["raw_cashflows"] = cleaned
-            st.session_state["data_label"] = f"Uploaded File: {uploaded.name} ({len(cleaned)} rows)"
-            st.success(f"Loaded {len(cleaned)} valid FX cash flows from **{uploaded.name}**.")
-    except Exception as exc:
-        st.error(f"Could not read file: {exc}")
+            st.session_state["raw_cashflows"] = ingested_df
+            st.session_state["data_label"] = f"{ingested_label} ({len(ingested_df)} rows)"
+            st.session_state["_upload_success_msg"] = (
+                f"Loaded **{len(ingested_df)}** valid FX cash flows from **{ingested_label}**."
+            )
+            st.session_state.pop("cashflow_editor", None)
+            st.rerun()
 
 edit_view = st.session_state["raw_cashflows"][
     ["value_date", "entity", "category", "currency", "certainty", "amount_fcy"]
