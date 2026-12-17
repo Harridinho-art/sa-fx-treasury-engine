@@ -2,7 +2,8 @@
 app/Home.py
 Single-Page Dark Corporate FX Hedging & ORE Risk Workbench.
 Includes plain-English column tooltips (? icons on headers), live reactive SARB/IFRS 9
-guardrails, editable/uploadable multi-currency cash flows, QuantLib pricing, and ORE XVA.
+guardrails, smart multi-sheet CSV/Excel ingestion with non-fabricating workbook context
+(N/A when absent), QuantLib pricing, and ORE XVA.
 """
 
 from __future__ import annotations
@@ -42,7 +43,12 @@ from core.layered_hedging import LAYERING_PROFILES, build_layered_hedge_schedule
 from core.market_data import MarketSnapshot, fetch_live_market_data
 from core.ore_engine import run_ore_xva_analysis
 from core.risk_metrics import compute_portfolio_var
-from core.smart_ingestion import render_smart_ingestion_panel
+from core.smart_ingestion import (
+    _clean_numeric,
+    _infer_pair_from_text,
+    empty_workbook_context,
+    render_smart_ingestion_panel,
+)
 from db.ledger import TreasuryLedger
 
 
@@ -116,8 +122,31 @@ def zip_directory_bytes(folder_path: str) -> bytes:
     return buf.getvalue()
 
 
+def _fmt_fcy_short(val: float | None, ccy: str) -> str:
+    if val is None:
+        return "N/A"
+    sym = {"USD": "$", "EUR": "€", "GBP": "£"}.get(ccy, f"{ccy} ")
+    av = abs(val)
+    if av >= 1e9:
+        return f"{sym}{val / 1e9:,.2f}bn"
+    if av >= 1e6:
+        return f"{sym}{val / 1e6:,.1f}M"
+    return f"{sym}{val:,.0f}"
+
+
+def _fmt_zar_short(val: float | None) -> str:
+    if val is None:
+        return "N/A"
+    av = abs(val)
+    if av >= 1e9:
+        return f"R{val / 1e9:,.2f}bn"
+    if av >= 1e6:
+        return f"R{val / 1e6:,.1f}M"
+    return f"R{val:,.0f}"
+
+
 # =============================================================================
-# INITIALIZE MARKET & SESSION CASH FLOW LEDGER
+# INITIALIZE MARKET, SESSION CASH FLOWS & WORKBOOK CONTEXT
 # =============================================================================
 base_mkt = load_base_market()
 ledger_db = TreasuryLedger()
@@ -127,6 +156,12 @@ if "raw_cashflows" not in st.session_state:
         start_date=base_mkt.as_of, horizon_months=12
     )
     st.session_state["data_label"] = "Pre-Loaded Demo: Highveld Bulk Resources (SA Commodity Exporter)"
+
+if "workbook_context" not in st.session_state:
+    st.session_state["workbook_context"] = empty_workbook_context()
+
+wb_ctx = st.session_state["workbook_context"]
+is_uploaded = bool(wb_ctx.get("is_uploaded", False))
 
 # =============================================================================
 # SIDEBAR: FULL SCENARIO & HEDGING CONTROLS
@@ -198,10 +233,43 @@ with st.sidebar:
 
     st.divider()
     st.markdown("#### 3. Company Risk Anchor")
-    ebitda_zar_m = st.number_input("Projected EBITDA (R Millions)", 50.0, 50_000.0, 1150.0, 50.0)
-    ebitda_limit_pct = st.slider("Max FX Risk Limit (% of EBITDA)", 1.0, 20.0, 5.0, 0.5) / 100.0
 
 mkt = apply_market_scenario(base_mkt, spot_shock_pct, zaronia_shift_bps, vol_shift_pct)
+
+wb_ebitda_zar = wb_ctx.get("projected_ebitda_zar")
+wb_ebitda_fcy = wb_ctx.get("projected_ebitda_fcy")
+wb_ccy = wb_ctx.get("currency", "USD")
+wb_pair = f"{wb_ccy}/ZAR" if wb_ccy in {"USD", "EUR", "GBP"} else "USD/ZAR"
+wb_spot_active = mkt.spot_rates.get(wb_pair, mkt.spot_rates["USD/ZAR"])
+
+if wb_ebitda_zar is None and wb_ebitda_fcy is not None:
+    wb_ebitda_zar = wb_ebitda_fcy * wb_spot_active
+
+with st.sidebar:
+    ebitda_available = True
+    if is_uploaded and wb_ebitda_zar is None:
+        override_ebitda = st.checkbox(
+            "Enter EBITDA manually (not found in workbook)",
+            value=False,
+            help="Off by default so uploaded models are not scored against Highveld's R1,150M demo EBITDA.",
+        )
+        if override_ebitda:
+            ebitda_zar_m = st.number_input("Projected EBITDA (R Millions)", 50.0, 500_000.0, 10_000.0, 500.0)
+        else:
+            ebitda_available = False
+            ebitda_zar_m = 1150.0
+            st.caption("EBITDA Risk Limit: **N/A** (not present in uploaded workbook)")
+    else:
+        default_ebitda_m = (wb_ebitda_zar / 1e6) if (is_uploaded and wb_ebitda_zar is not None) else 1150.0
+        ebitda_zar_m = st.number_input(
+            "Projected EBITDA (R Millions)",
+            50.0,
+            1_000_000.0,
+            float(round(default_ebitda_m, 1)),
+            50.0,
+        )
+    ebitda_limit_pct = st.slider("Max FX Risk Limit (% of EBITDA)", 1.0, 20.0, 5.0, 0.5) / 100.0
+
 profile = CorporateProfile(
     projected_ebitda_zar=ebitda_zar_m * 1e6,
     risk_bearing_capacity_pct=ebitda_limit_pct,
@@ -224,11 +292,12 @@ st.markdown("### 1. Live FX Market & Historical Volatility")
 
 ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2, 2, 1.5])
 with ctrl_col1:
+    default_pair_choice = wb_ccy + "/ZAR" if (is_uploaded and wb_ccy in {"USD", "EUR", "GBP"}) else "USD/ZAR"
     selected_pair = st.segmented_control(
         "Currency Pair",
         options=["USD/ZAR", "EUR/ZAR", "GBP/ZAR"],
-        default="USD/ZAR",
-    ) or "USD/ZAR"
+        default=default_pair_choice,
+    ) or default_pair_choice
 with ctrl_col2:
     tf_map = {"3M": 63, "6M": 126, "1Y": 252, "2Y": 504, "5Y": 1260}
     tf_choice = st.segmented_control(
@@ -237,7 +306,15 @@ with ctrl_col2:
         default="1Y",
     ) or "1Y"
 with ctrl_col3:
-    default_budget = profile.budget_rates.get(selected_pair, mkt.spot_rates[selected_pair])
+    wb_budget_for_pair = wb_ctx.get("budget_fx_rates", {}).get(selected_pair)
+    if wb_budget_for_pair is not None:
+        default_budget = float(wb_budget_for_pair)
+    elif is_uploaded:
+        default_budget = round(base_mkt.spot_rates[selected_pair], 2)
+    else:
+        default_budget = float(profile.budget_rates.get(selected_pair, mkt.spot_rates[selected_pair]))
+
+    budget_key = f"budget_{st.session_state['data_label']}_{selected_pair}"
     user_budget_rate = st.number_input(
         f"Your {selected_pair} Budget Rate",
         min_value=1.0,
@@ -245,7 +322,14 @@ with ctrl_col3:
         value=float(default_budget),
         step=0.05,
         format="%.2f",
+        key=budget_key,
     )
+
+if is_uploaded:
+    if wb_budget_for_pair is not None:
+        st.caption(f"Budget rate pulled from uploaded workbook (`{wb_ctx['source_name']}`): **R{wb_budget_for_pair:.4f}**")
+    else:
+        st.caption(f"Workbook `{selected_pair}` budget rate: **N/A** (defaulting to current live spot; adjust above anytime).")
 
 m1, m2, m3, m4 = st.columns(4)
 live_spot = mkt.spot_rates[selected_pair]
@@ -299,6 +383,23 @@ if not mkt.history.empty and selected_pair in mkt.history.columns:
     )
     st.plotly_chart(fig, width="stretch")
 
+if wb_ctx.get("fx_scenarios_df") is not None:
+    st.markdown(f"**Uploaded Workbook FX & Commodity Scenarios (`{wb_ctx['source_name']}`)**")
+    scen_df = wb_ctx["fx_scenarios_df"].copy()
+    fx_col = next((c for c in scen_df.columns if _infer_pair_from_text(c)), None)
+    if fx_col:
+        pair_tag = _infer_pair_from_text(fx_col)
+        ref_spot = mkt.spot_rates.get(pair_tag, live_spot)
+        scen_df["Implied Shock vs Active Spot"] = scen_df[fx_col].apply(
+            lambda v: f"{((_clean_numeric(v) - ref_spot) / ref_spot * 100):+.1f}%"
+            if (_clean_numeric(v) is not None and ref_spot > 0) else "N/A"
+        )
+    st.dataframe(scen_df, width="stretch", hide_index=True)
+
+if wb_ctx.get("market_benchmarks_df") is not None:
+    with st.expander(f"Commodity & Market Benchmarks (from `{wb_ctx['source_name']}`)", expanded=False):
+        st.dataframe(wb_ctx["market_benchmarks_df"], width="stretch", hide_index=True)
+
 st.divider()
 
 # =============================================================================
@@ -335,6 +436,7 @@ with up_col3:
             start_date=base_mkt.as_of, horizon_months=12
         )
         st.session_state["data_label"] = "Pre-Loaded Demo: Highveld Bulk Resources (SA Commodity Exporter)"
+        st.session_state["workbook_context"] = empty_workbook_context()
         st.session_state.pop("cashflow_editor", None)
         st.session_state.pop("_smart_auto_loaded_sig", None)
         st.rerun()
@@ -349,7 +451,7 @@ if uploaded is not None:
             df_in = df_in.rename(columns={"description": "category"})
         return normalize_cashflow_dataframe(df_in, as_of=mkt.as_of)
 
-    ingested_df, ingested_label = render_smart_ingestion_panel(
+    ingested_df, ingested_label, ingested_ctx = render_smart_ingestion_panel(
         uploaded,
         _normalize_smart_upload,
     )
@@ -359,11 +461,32 @@ if uploaded is not None:
         else:
             st.session_state["raw_cashflows"] = ingested_df
             st.session_state["data_label"] = f"{ingested_label} ({len(ingested_df)} rows)"
+            st.session_state["workbook_context"] = ingested_ctx or empty_workbook_context()
             st.session_state["_upload_success_msg"] = (
-                f"Loaded **{len(ingested_df)}** valid FX cash flows from **{ingested_label}**."
+                f"Applied **{len(ingested_df)}** FX cash flows & relevant workbook context from **{ingested_label}**."
             )
             st.session_state.pop("cashflow_editor", None)
             st.rerun()
+
+if is_uploaded:
+    has_budget = bool(wb_ctx.get("budget_fx_rates"))
+    has_scen = wb_ctx.get("fx_scenarios_df") is not None
+    has_bm = wb_ctx.get("market_benchmarks_df") is not None
+    has_liq = any(wb_ctx.get(k) is not None for k in ["opening_cash_fcy", "closing_cash_fcy", "undrawn_rcf_fcy", "rmi_fcy", "total_available_liquidity_fcy"])
+    has_debt = wb_ctx.get("debt_profile_df") is not None
+    has_ebitda = (wb_ctx.get("projected_ebitda_zar") is not None) or (wb_ctx.get("projected_ebitda_fcy") is not None)
+
+    cov_rows = [
+        {"Section": "1. Market & Scenarios", "Workbook Data": ", ".join(p for p, ok in [("Budget FX", has_budget), ("Scenarios", has_scen), ("Benchmarks", has_bm)] if ok) or "N/A", "Status": "Populated" if (has_budget or has_scen or has_bm) else "N/A (uses live yfinance)"},
+        {"Section": "2. Active Cash Flows", "Workbook Data": f"{len(st.session_state['raw_cashflows'])} rows ({', '.join(wb_ctx.get('entities', []))})", "Status": "Populated"},
+        {"Section": "3. CFC / Liquidity / Debt", "Workbook Data": ", ".join(p for p, ok in [("Cash/RCF/RMI", has_liq), ("Debt Profile", has_debt), ("EBITDA", has_ebitda)] if ok) or "CFC from Cash Flows only", "Status": "Populated" if (has_liq or has_debt or has_ebitda) else "Partial (Liquidity/EBITDA: N/A)"},
+        {"Section": "4. Layered Hedging", "Workbook Data": f"Driven by uploaded flows ({wb_ctx.get('currency', 'MULTI')})", "Status": "Populated"},
+        {"Section": "5A. Deal Scenario Tester", "Workbook Data": "N/A (standalone sandbox)", "Status": "Standalone"},
+        {"Section": "5B. ORE Credit / XVA", "Workbook Data": "Driven by Section 4 hedge book", "Status": "Populated"},
+        {"Section": "5C. IFRS 9 / SARB", "Workbook Data": "EBITDA Limit: " + ("Populated" if ebitda_available else "N/A"), "Status": "Partial" if not ebitda_available else "Populated"},
+    ]
+    with st.expander(f"Workbook Data Coverage Map — `{wb_ctx['source_name']}` (Populated vs N/A)", expanded=True):
+        st.dataframe(pd.DataFrame(cov_rows), width="stretch", hide_index=True)
 
 edit_view = st.session_state["raw_cashflows"][
     ["value_date", "entity", "category", "currency", "certainty", "amount_fcy"]
@@ -411,7 +534,6 @@ open_residual_df = schedule[["pair", "unhedged_fcy", "spot_rate"]].copy()
 open_residual_df["net_exposure_zar"] = open_residual_df["unhedged_fcy"] * open_residual_df["spot_rate"]
 var_hedged = compute_portfolio_var(open_residual_df, mkt, profile, confidence=0.99, horizon_days=10)
 
-# Calculate Firm Commitment % of total gross volume for SARB documentary check
 total_abs_fcy = float(active_cashflows["amount_fcy"].abs().sum())
 firm_abs_fcy = float(active_cashflows.loc[active_cashflows["certainty"] == "Firm Commitment", "amount_fcy"].abs().sum())
 firm_share_pct = (firm_abs_fcy / total_abs_fcy * 100.0) if total_abs_fcy > 0 else 0.0
@@ -419,26 +541,34 @@ firm_share_pct = (firm_abs_fcy / total_abs_fcy * 100.0) if total_abs_fcy > 0 els
 st.divider()
 
 # =============================================================================
-# SECTION 3: CONSOLIDATED CURRENCY MAP & MULTI-CURRENCY CFC NETTING
+# SECTION 3: CONSOLIDATED CURRENCY MAP, CFC NETTING & UPLOADED LIQUIDITY BUFFERS
 # =============================================================================
 st.markdown("### 3. Consolidated Currency Map & Multi-Currency CFC Netting")
 
 total_net_zar = float(ccy_map["net_exposure_zar"].sum())
 total_cfc_zar = float(ccy_map["cfc_savings_zar"].sum())
 k1, k2, k3, k4 = st.columns(4)
-k1.metric("Net Open Portfolio (ZAR)", f"R{total_net_zar / 1e9:,.2f}bn", delta=f"{len(ccy_map)} active currencies")
-k2.metric("CFC Natural Hedge Offset", f"R{total_cfc_zar / 1e6:,.1f}M", delta="Zero bank spread paid")
+k1.metric("Net Open Portfolio (ZAR)", _fmt_zar_short(total_net_zar), delta=f"{len(ccy_map)} active currencies")
+k2.metric("CFC Natural Hedge Offset", _fmt_zar_short(total_cfc_zar), delta="Zero bank spread paid")
 k3.metric(
     "10-Day VaR: Before → After Hedge",
-    f"R{var_hedged.parametric_var_zar / 1e6:,.1f}M",
-    delta=f"Down from R{var_unhedged.parametric_var_zar / 1e6:,.1f}M",
+    _fmt_zar_short(var_hedged.parametric_var_zar),
+    delta=f"Down from {_fmt_zar_short(var_unhedged.parametric_var_zar)}",
 )
-k4.metric(
-    "Residual Risk vs. EBITDA Limit",
-    f"{var_hedged.var_to_ebitda_pct:.1f}%",
-    delta="WITHIN LIMIT" if not var_hedged.breaches_capacity else f"OVER {ebitda_limit_pct*100:.1f}% LIMIT",
-    delta_color="normal" if not var_hedged.breaches_capacity else "inverse",
-)
+if ebitda_available:
+    k4.metric(
+        "Residual Risk vs. EBITDA Limit",
+        f"{var_hedged.var_to_ebitda_pct:.1f}%",
+        delta="WITHIN LIMIT" if not var_hedged.breaches_capacity else f"OVER {ebitda_limit_pct*100:.1f}% LIMIT",
+        delta_color="normal" if not var_hedged.breaches_capacity else "inverse",
+    )
+else:
+    k4.metric(
+        "Residual Risk vs. EBITDA Limit",
+        "N/A",
+        delta="EBITDA not in workbook",
+        delta_color="off",
+    )
 
 st.markdown("**Consolidated Currency Map (All Active Currencies)**")
 st.dataframe(
@@ -484,20 +614,108 @@ st.dataframe(
     },
 )
 
+# Uploaded Liquidity Buffers, Debt Maturity & Live FX Spot Shock Revaluation
+if is_uploaded:
+    st.markdown(f"**Liquidity Headroom & Balance Sheet Context (`{', '.join(wb_ctx.get('entities', []))}` — Revalued Live at {wb_pair} R{wb_spot_active:.4f})**")
+    open_c = wb_ctx.get("opening_cash_fcy")
+    close_c = wb_ctx.get("closing_cash_fcy")
+    rcf_c = wb_ctx.get("undrawn_rcf_fcy")
+    rmi_c = wb_ctx.get("rmi_fcy")
+    tot_liq_c = wb_ctx.get("total_available_liquidity_fcy")
+
+    l1, l2, l3, l4 = st.columns(4)
+    l1.metric(
+        "Opening Cash",
+        _fmt_fcy_short(open_c, wb_ccy),
+        delta=_fmt_zar_short(open_c * wb_spot_active) if open_c is not None else "N/A",
+        delta_color="off",
+    )
+    l2.metric(
+        "Closing Cash",
+        _fmt_fcy_short(close_c, wb_ccy),
+        delta=_fmt_zar_short(close_c * wb_spot_active) if close_c is not None else "N/A",
+        delta_color="off",
+    )
+    l3.metric(
+        "Undrawn RCF",
+        _fmt_fcy_short(rcf_c, wb_ccy),
+        delta=_fmt_zar_short(rcf_c * wb_spot_active) if rcf_c is not None else "Not in workbook",
+        delta_color="off",
+    )
+    l4.metric(
+        "Total Liquidity / RMI",
+        _fmt_fcy_short(tot_liq_c, wb_ccy),
+        delta=f"RMI: {_fmt_fcy_short(rmi_c, wb_ccy)}" if rmi_c is not None else "RMI: N/A",
+        delta_color="off",
+    )
+
+    liq_tl = wb_ctx.get("liquidity_timeline")
+    if liq_tl is not None and not liq_tl.empty:
+        agg_tl = liq_tl.groupby(["value_date", "period_label"], as_index=False).sum(numeric_only=True).sort_values("value_date")
+        fig_liq = go.Figure()
+        if "closing_cash" in agg_tl.columns:
+            fig_liq.add_trace(go.Bar(x=agg_tl["period_label"], y=(agg_tl["closing_cash"] * wb_spot_active) / 1e9, name="Closing Cash (ZAR bn)", marker_color="#00D4AA"))
+        if "undrawn_rcf" in agg_tl.columns:
+            fig_liq.add_trace(go.Bar(x=agg_tl["period_label"], y=(agg_tl["undrawn_rcf"] * wb_spot_active) / 1e9, name="Undrawn RCF (ZAR bn)", marker_color="#3B82F6"))
+        if "rmi" in agg_tl.columns:
+            fig_liq.add_trace(go.Bar(x=agg_tl["period_label"], y=(agg_tl["rmi"] * wb_spot_active) / 1e9, name="RMI (ZAR bn)", marker_color="#F59E0B"))
+        fig_liq.update_layout(
+            barmode="stack",
+            template="plotly_dark",
+            height=260,
+            margin=dict(l=10, r=10, t=20, b=10),
+            yaxis_title="ZAR Billions (at Active Spot)",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            xaxis=dict(gridcolor="#1F2937"),
+            yaxis=dict(gridcolor="#1F2937"),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig_liq, width="stretch")
+
+    debt_df = wb_ctx.get("debt_profile_df")
+    if debt_df is not None and not debt_df.empty:
+        debt_view = debt_df.copy()
+        debt_view["ZAR Equivalent (Active Spot)"] = debt_view["Amount (FCY)"] * wb_spot_active
+        with st.expander(f"Debt Maturity Profile (revalued live at {wb_pair} R{wb_spot_active:.4f})", expanded=True):
+            st.dataframe(
+                debt_view,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Maturity Bucket": st.column_config.TextColumn("Maturity Bucket"),
+                    "Amount (FCY)": st.column_config.NumberColumn(f"Principal ({wb_ccy})", format="%,.0f"),
+                    "ZAR Equivalent (Active Spot)": st.column_config.NumberColumn("ZAR Equivalent (Active Spot)", format="R%,.0f"),
+                },
+            )
+
+    if wb_ctx.get("macro_assumptions_df") is not None:
+        with st.expander("Extracted Workbook Assumptions"):
+            st.dataframe(wb_ctx["macro_assumptions_df"], width="stretch", hide_index=True)
+
+    if wb_ctx.get("commentary_notes"):
+        with st.expander("Workbook Stress Commentary & Notes (full sheet text)"):
+            for note in wb_ctx["commentary_notes"]:
+                st.markdown(f"- {note}")
+
 st.divider()
 
 # =============================================================================
 # SECTION 4: LAYERED EXECUTION SCHEDULE & CSV EXPORT
 # =============================================================================
 st.markdown("### 4. Layered Hedging Execution Schedule (QuantLib-Priced)")
+ccy_note = (
+    f" • Uniform import currency: **{wb_ccy}** (edit individual rows in Section 2 for multi-currency)"
+    if (is_uploaded and wb_ctx.get("uniform_currency")) else ""
+)
 st.caption(
     f"Active Ladder: **Q1 {q1_hr*100:.0f}% | Q2 {q2_hr*100:.0f}% | Q3 {q3_hr*100:.0f}% | Q4 {q4_hr*100:.0f}%** • "
-    f"Mix: **{fec_share*100:.0f}% FEC / {(1-fec_share)*100:.0f}% Option** • Spread: **{bank_markup_pips:.0f} pips**"
+    f"Mix: **{fec_share*100:.0f}% FEC / {(1-fec_share)*100:.0f}% Option** • Spread: **{bank_markup_pips:.0f} pips**{ccy_note}"
 )
 
 s1, s2, s3, s4 = st.columns(4)
-s1.metric("Overall Hedge Ratio", f"{carry.overall_hedge_ratio_pct:.1f}%", delta=f"R{carry.total_hedged_zar / 1e9:,.2f}bn covered")
-s2.metric("Unhedged Residual", f"R{carry.total_unhedged_zar / 1e9:,.2f}bn", delta="Floating at spot")
+s1.metric("Overall Hedge Ratio", f"{carry.overall_hedge_ratio_pct:.1f}%", delta=f"{_fmt_zar_short(carry.total_hedged_zar)} covered")
+s2.metric("Unhedged Residual", _fmt_zar_short(carry.total_unhedged_zar), delta="Floating at spot")
 s3.metric("Net Forward Points Carry", f"R{carry.net_portfolio_carry_zar / 1e6:+,.2f}M", delta="ZARONIA vs Foreign rate diff")
 s4.metric("Ex-Ante Bank Spread Cost", f"R{carry.total_bank_spread_cost_zar / 1e6:,.2f}M", delta=f"At {bank_markup_pips:.0f} pips")
 
@@ -557,9 +775,12 @@ tab_pricer, tab_ore, tab_gov = st.tabs([
     "IFRS 9 Hedge Accounting & SARB ExCon Guardrails",
 ])
 
-# --- TAB A: QUANTLIB INTERACTIVE DEAL PRICER ---
+# --- TAB A: QUANTLIB INTERACTIVE DEAL PRICER (STANDALONE SANDBOX) ---
 with tab_pricer:
-    st.caption("Test any single shipment or invoice across FEC, Vanilla Option, Zero-Cost Collar, Participating Forward, and TARF.")
+    st.caption(
+        "**Standalone Deal Sandbox** (independent of uploaded workbook) — test any single shipment or invoice "
+        "across FEC, Vanilla Option, Zero-Cost Collar, Participating Forward, and TARF."
+    )
     p1, p2, p3, p4, p5 = st.columns(5)
     deal_pair = p1.selectbox("Pair", ["USD/ZAR", "EUR/ZAR", "GBP/ZAR"], index=0)
     deal_dir = p2.selectbox("Role", ["Exporter (Sell FCY)", "Importer (Buy FCY)"], index=0)
@@ -689,8 +910,8 @@ with tab_pricer:
 # --- TAB B: ORE COUNTERPARTY CREDIT LINES, CVA & XML EXPORT ---
 with tab_ore:
     st.caption(
-        "Runs the ORE simulation engine on your live layered hedge book across Standard Bank, RMB (CSA), and Nedbank. "
-        "Exports genuine ORE XML files and syncs trades to SQLite."
+        f"Runs the ORE simulation engine on the live layered hedge book for **{st.session_state['data_label']}** "
+        "across Standard Bank, RMB (CSA), and Nedbank. Exports genuine ORE XML files and syncs trades to SQLite."
     )
     o_col1, o_col2 = st.columns([1.2, 1.8])
     n_ore_paths = o_col1.select_slider("ORE Simulation Paths", options=[500, 1000, 2000, 5000], value=1000)
@@ -717,7 +938,7 @@ with tab_ore:
     x1.metric("Active OTC Trades", f"{len(xva_res.trade_book)}")
     x2.metric("Portfolio CVA (Bank Risk)", f"R{xva_res.total_cva_zar:,.0f}")
     x3.metric("Portfolio FVA (Funding)", f"R{xva_res.total_fva_zar:,.0f}")
-    x4.metric("Peak 95% PFE Exposure", f"R{xva_res.peak_portfolio_pfe95_zar / 1e6:,.1f}M")
+    x4.metric("Peak 95% PFE Exposure", _fmt_zar_short(xva_res.peak_portfolio_pfe95_zar))
 
     st.markdown("**Counterparty Bank Credit Line Utilization & XVA (ORE Netting Sets)**")
     st.dataframe(
@@ -765,7 +986,7 @@ with tab_ore:
 with tab_gov:
     st.markdown("**1. IFRS 9 Cash Flow Hedge Effectiveness & 2-Year P&L Impact Tester**")
     st.caption(
-        "Test whether a hedge qualifies for IFRS 9 Hedge Accounting (80%–125% Dollar-Offset rule). "
+        "Shipment-level IFRS 9 sandbox anchored to the live USD/ZAR spot rate (80%–125% Dollar-Offset rule). "
         "Hover over the `?` icons in the table headers below for plain-English explanations."
     )
 
@@ -785,7 +1006,7 @@ with tab_gov:
         30.0,
         round(mkt.spot_rates["USD/ZAR"] * 0.90, 2),
         0.10,
-        help="Exchange rate when coal is actually shipped and invoiced in FY27.",
+        help="Exchange rate when goods are actually shipped and invoiced in FY27.",
     )
     ifrs_basis = g4.number_input(
         "Timing / Basis Mismatch (ZAR)",
@@ -844,7 +1065,7 @@ with tab_gov:
             "No Hedge Acct (FY26)": st.column_config.NumberColumn(
                 "No Hedge Acct (FY26)",
                 format="R%,.0f",
-                help="FY26 P&L WITHOUT Hedge Accounting. The bank hedge's mark-to-market gain/loss crashes directly into FY26 profit before any coal is even shipped!",
+                help="FY26 P&L WITHOUT Hedge Accounting. The bank hedge's mark-to-market gain/loss crashes directly into FY26 profit before shipment!",
             ),
             "No Hedge Acct (FY27)": st.column_config.NumberColumn(
                 "No Hedge Acct (FY27)",
@@ -854,14 +1075,14 @@ with tab_gov:
             "No Hedge Acct (Total)": st.column_config.NumberColumn(
                 "No Hedge Acct (Total)",
                 format="R%,.0f",
-                help="Combined 2-year total WITHOUT Hedge Accounting (same final cash, way messier Operating Profit).",
+                help="Combined 2-year total WITHOUT Hedge Accounting (same final cash, messier Operating Profit).",
             ),
         },
     )
 
     st.divider()
     st.markdown("**2. Live SARB FinSurv (CEMAD) & Treasury Governance Guardrails**")
-    st.caption("Every status below updates live—try lowering Q1–Q4 cover, tightening your EBITDA limit, or triggering an IFRS 9 disqualification above to watch statuses flip to REVIEW / BREACH.")
+    st.caption("Updates live from the active portfolio. Where an uploaded workbook lacks EBITDA, the Board EBITDA check displays N/A rather than evaluating against demo data.")
 
     max_util = float(xva_res.netting_set_xva["line_utilization_pct"].max())
     blotter_count = len(ledger_db.get_blotter())
@@ -869,14 +1090,19 @@ with tab_gov:
         evaluate_sarb_excon_compliance(
             hedge_schedule=schedule,
             max_credit_util_pct=max_util,
-            var_breach=var_hedged.breaches_capacity,
-            var_to_ebitda_pct=var_hedged.var_to_ebitda_pct,
+            var_breach=var_hedged.breaches_capacity if ebitda_available else False,
+            var_to_ebitda_pct=var_hedged.var_to_ebitda_pct if ebitda_available else 0.0,
             ebitda_limit_pct=ebitda_limit_pct * 100.0,
             ifrs9_res=ifrs_res,
             firm_share_pct=firm_share_pct,
             blotter_count=blotter_count,
         )
     )
+    if not ebitda_available:
+        ebitda_mask = excon_df["Control"].astype(str).str.contains("EBITDA", case=False, na=False)
+        excon_df.loc[ebitda_mask, "Observed"] = "N/A (EBITDA not in workbook)"
+        excon_df.loc[ebitda_mask, "Status"] = "N/A"
+
     st.dataframe(
         excon_df,
         width="stretch",
@@ -884,7 +1110,7 @@ with tab_gov:
         column_config={
             "Control": st.column_config.TextColumn("Control", width="medium", help="SARB regulatory rule or internal board policy guardrail."),
             "Rule": st.column_config.TextColumn("Rule", width="large", help="Exact threshold required to pass."),
-            "Observed": st.column_config.TextColumn("Observed", width="medium", help="Live value calculated right now from your portfolio & scenarios."),
-            "Status": st.column_config.TextColumn("Status", width="small", help="Live verdict: ✅ PASS, ⚠️ REVIEW, or ❌ BREACH."),
+            "Observed": st.column_config.TextColumn("Observed", width="medium", help="Live value calculated right now from your active portfolio & scenarios."),
+            "Status": st.column_config.TextColumn("Status", width="small", help="Live verdict: PASS, REVIEW, BREACH, or N/A when input data is not supplied."),
         },
     )
